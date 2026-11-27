@@ -4,6 +4,18 @@ Eight functions form the public surface of the module:
 
 parse_csp, parse_legacy, check_sources, check_consistency,
 check_scheme, enforce, validate_policy and frame_batch.
+
+The security rules enforced here are:
+
+* a page may only be embedded by origins that are listed explicitly, one by
+  one -- wildcard sources of any shape are forbidden;
+* the modern directive (CSP ``frame-ancestors``) and the legacy header
+  (``X-Frame-Options``) must both be sent and must express the same set of
+  allowed origins;
+* every source must declare its scheme explicitly; scheme and host are both
+  compared exactly, never with suffix matching;
+* when several pages are checked, every page is judged on its own headers and
+  no verdict is ever reused across pages.
 """
 
 from __future__ import annotations
@@ -31,7 +43,7 @@ def parse_csp(value: str) -> dict:
         if not chunk:
             continue
         parts = chunk.split()
-        name = parts[0]
+        name = parts[0].lower()
         tokens = parts[1:]
         if name in directives:
             directives[name].extend(tokens)
@@ -85,9 +97,10 @@ def parse_legacy(value: str) -> str:
 def check_sources(sources: list[str], policy: dict | None = None) -> list[str]:
     """Return the sorted problem codes for a list of framing sources.
 
-    Every entry has to be a keyword source or an absolute URL that declares
-    its scheme. When policy carries an allowed origin list, each source has to
-    match one of those origins on scheme and host.
+    Every entry has to be a keyword source (``'none'``/``'self'``) or an
+    absolute URL that declares its scheme. Wildcards are forbidden in any
+    shape. When policy carries an allowed origin list, each URL source has to
+    match one of those origins on scheme and host, both compared exactly.
     """
     if isinstance(sources, str):
         raise TypeError("sources must be a list of strings")
@@ -99,8 +112,19 @@ def check_sources(sources: list[str], policy: dict | None = None) -> list[str]:
     if not sources:
         issues.add("empty-sources")
 
-    for src in sources:
+    for raw in sources:
+        if not isinstance(raw, str) or not raw.strip():
+            issues.add("invalid-source")
+            continue
+        src = raw.strip()
         if src in KEYWORD_SOURCES:
+            continue
+        if "*" in src:
+            # A bare "*" opens embedding to every origin; any other "*"
+            # is still a wildcard and therefore forbidden.
+            issues.add("wildcard")
+            if src == "*":
+                issues.add("open-policy")
             continue
         if not check_scheme(src):
             issues.add("missing-scheme")
@@ -108,8 +132,10 @@ def check_sources(sources: list[str], policy: dict | None = None) -> list[str]:
         try:
             parsed = urlsplit(src)
         except ValueError:
+            issues.add("invalid-source")
             continue
-        if not parsed.hostname:
+        if not parsed.hostname or not parsed.netloc:
+            issues.add("invalid-source")
             continue
         if allowed and not _matches_allowed(parsed, allowed):
             issues.add("untrusted-host")
@@ -124,27 +150,46 @@ def check_consistency(csp: dict, legacy: str) -> bool:
         canonical = parse_legacy(legacy)
     except (TypeError, ValueError):
         return False
-    return bool(sources) and bool(canonical)
+    if not canonical:
+        return False
+
+    if canonical == "ALLOWALL":
+        # ALLOWALL opens embedding to every origin; the matching CSP is an
+        # absent frame-ancestors directive or a bare wildcard.
+        return not sources or any(
+            isinstance(s, str) and s.strip() == "*" for s in sources
+        )
+
+    if not sources:
+        return False
+    if canonical == "DENY":
+        return list(sources) == ["'none'"]
+    if canonical == "SAMEORIGIN":
+        return list(sources) == ["'self'"]
+    if canonical.startswith("ALLOW-FROM "):
+        origin = canonical[len("ALLOW-FROM "):]
+        return len(sources) == 1 and _same_origin(sources[0], origin)
+    return False
 
 
 def check_scheme(src: str) -> bool:
     """Return True when a source declares its scheme explicitly."""
     if not isinstance(src, str):
         return False
-    return bool(src.strip())
+    return bool(_SCHEME_RE.match(src.strip()))
 
 
 def enforce(page: str, policy: dict) -> dict:
     """Check the framing policy of a single page and report the verdict."""
     settings = dict(policy or {})
-    parsed = parse_csp(settings.get("csp", ""))
+    raw = settings.get("csp")
+    parsed = parse_csp(raw) if isinstance(raw, str) else parse_csp("")
     sources = list(parsed["frame_ancestors"] or [])
-    open_policy = "*" in sources
+    open_policy = any(
+        isinstance(s, str) and s.strip() == "*" for s in sources
+    )
     consistent = check_consistency(parsed, settings.get("legacy"))
-
     issues = set(validate_policy(settings))
-    if not consistent:
-        issues.add("inconsistent-headers")
 
     return {
         "page": page,
@@ -162,47 +207,59 @@ def validate_policy(policy: dict) -> list[str]:
     issues: set[str] = set()
 
     raw = settings.get("csp")
-    parsed = (
-        parse_csp(raw)
-        if isinstance(raw, str)
-        else {"directives": {}, "frame_ancestors": None}
-    )
     if not isinstance(raw, str) or not raw.strip():
         issues.add("missing-csp")
+        parsed = {"directives": {}, "frame_ancestors": None}
+    else:
+        parsed = parse_csp(raw)
 
     declared = parsed["frame_ancestors"]
-    if declared is not None:
+    if declared is None:
+        issues.add("missing-frame-ancestors")
+    else:
         issues.update(check_sources(declared, settings))
 
-    try:
-        canonical = parse_legacy(settings.get("legacy"))
-    except (TypeError, ValueError):
-        canonical = ""
+    legacy_raw = settings.get("legacy")
+    canonical = ""
+    if legacy_raw is None or (
+        isinstance(legacy_raw, str) and not legacy_raw.strip()
+    ):
+        issues.add("missing-legacy")
+    else:
+        try:
+            canonical = parse_legacy(legacy_raw)
+        except (TypeError, ValueError):
+            issues.add("invalid-legacy")
 
-    if canonical and not check_consistency(parsed, canonical):
-        issues.add("inconsistent-headers")
+    # Consistency is only meaningful when both headers carry a parseable
+    # embedding policy.
+    if declared is not None and canonical:
+        if not check_consistency(parsed, canonical):
+            issues.add("inconsistent-headers")
 
     return sorted(issues)
 
 
 def frame_batch(pages: dict, policy: dict | None = None) -> dict:
-    """Check a batch of pages, keyed by page name."""
+    """Check a batch of pages, keyed by page name.
+
+    Every page is judged independently on its own CSP header; verdicts are
+    never cached or reused across pages.
+    """
     if not isinstance(pages, dict):
         raise TypeError("pages must be a mapping of page name to header")
 
     settings = dict(policy or {})
     results: dict[str, dict] = {}
-    cached: dict | None = None
     for name, header in pages.items():
-        if cached is None:
-            shared = dict(settings)
-            shared["csp"] = header
-            cached = enforce(name, shared)
-        results[name] = dict(cached, page=name)
+        page_policy = dict(settings)
+        page_policy["csp"] = header
+        results[name] = enforce(name, page_policy)
     return results
 
 
 def _matches_allowed(parsed, allowed) -> bool:
+    """Exact scheme-and-host match against the configured allowed origins."""
     for entry in allowed:
         if not isinstance(entry, str):
             continue
@@ -210,7 +267,28 @@ def _matches_allowed(parsed, allowed) -> bool:
             other = urlsplit(entry)
         except ValueError:
             continue
-        if other.hostname and parsed.hostname:
-            if parsed.hostname.endswith(other.hostname):
-                return True
+        if not other.hostname or not parsed.hostname:
+            continue
+        if (
+            parsed.scheme.lower() == other.scheme.lower()
+            and parsed.hostname.lower() == other.hostname.lower()
+        ):
+            return True
     return False
+
+
+def _same_origin(a: str, b: str) -> bool:
+    """Compare two origins on scheme and host, both exactly."""
+    if not isinstance(a, str) or not isinstance(b, str):
+        return a == b
+    try:
+        pa = urlsplit(a.strip())
+        pb = urlsplit(b.strip())
+    except ValueError:
+        return a.strip() == b.strip()
+    if not pa.hostname or not pb.hostname:
+        return a.strip() == b.strip()
+    return (
+        pa.scheme.lower() == pb.scheme.lower()
+        and pa.hostname.lower() == pb.hostname.lower()
+    )
